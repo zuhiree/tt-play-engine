@@ -19,6 +19,13 @@ if [ ! -d wine-tools ]; then
   bash build-scripts/build-step0.sh
 fi
 
+echo "==> TT Play build options: Wayland display driver on (our own display server, TT Display)"
+sed -i 's/--without-wayland/--with-wayland/' "$STEP"
+grep -q -- "--with-wayland" "$STEP"
+# The build machine's wayland-scanner generates the protocol code (the one in the Android
+# libraries is an Android program and can't run here).
+export WAYLAND_SCANNER=/usr/bin/wayland-scanner
+
 echo "==> android_sysvshm"
 bash "$STEP" --build-sysvshm
 echo "==> ntsync-android"

@@ -3,6 +3,8 @@ name: Build TT Play engine
 # Builds the parts of TT Play's game engine from their official source code:
 #   * Wine (Valve Proton, Android build scripts by GameNative)  LGPL-2.1
 #   * FEX as Windows DLLs (x86 -> ARM translation inside Wine)  MIT
+#   * Android libraries Wine needs to show windows (Termux packages, MIT-style licences)
+#     and the devkit for TT Display, TT Play's own display server
 #   * Windows test programs (our own)
 # and publishes them as one release that the TT Play app downloads.
 
@@ -15,6 +17,7 @@ on:
       - 'patches/**'
       - 'scripts/**'
       - 'tests/**'
+      - 'runtime/**'
 
 permissions:
   contents: write
@@ -57,7 +60,7 @@ jobs:
           sudo dpkg --add-architecture i386
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential git wget curl unzip flex bison gettext \
-            autoconf automake libtool pkg-config ccache zstd mingw-w64 \
+            autoconf automake libtool pkg-config ccache zstd mingw-w64 libwayland-bin \
             gcc-multilib g++-multilib libfreetype6-dev libfreetype6-dev:i386 \
             libpng-dev libpng-dev:i386 zlib1g-dev zlib1g-dev:i386
 
@@ -130,6 +133,14 @@ jobs:
       - name: What Wine needs on the phone
         run: bash scripts/report-wine.sh "$HOME/compiled-files-aarch64" "$HOME/Android/Sdk/ndk/$NDK_DIR_NAME" | tee wine-report.txt
 
+      - name: Package the libraries Wine needs on the phone, and the TT Display devkit
+        run: |
+          bash scripts/package-runtime.sh \
+            "$HOME/termuxfs/aarch64/data/data/com.termux/files/usr" \
+            "$HOME/compiled-files-aarch64" \
+            "$HOME/Android/Sdk/ndk/$NDK_DIR_NAME" \
+            "$GITHUB_WORKSPACE" | tee runtime-report.txt
+
       - name: Package Wine
         run: |
           tar -C "$HOME/compiled-files-aarch64" -I 'zstd -19 -T0' -cf "wine-proton-${PROTON_VERSION}-arm64ec-android.tar.zst" bin lib share
@@ -141,6 +152,9 @@ jobs:
           path: |
             wine-proton-*.tar.zst
             wine-report.txt
+            runtime-android.tar.zst
+            ttdisplay-devkit.tar.zst
+            runtime-report.txt
           retention-days: 14
 
   # ------------------------------------------------------------------ FEX
@@ -197,6 +211,8 @@ jobs:
           mkdir -p tests-out
           x86_64-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-win64.exe tests/hello-win.c
           i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-win32.exe tests/hello-win.c
+          x86_64-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-gui64.exe tests/hello-gui.c -lgdi32 -luser32
+          i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-gui32.exe tests/hello-gui.c -lgdi32 -luser32
           tar -C tests-out -I 'zstd -19' -cf windows-tests.tar.zst .
       - uses: actions/upload-artifact@v4
         with:
@@ -215,7 +231,7 @@ jobs:
       - name: Collect files
         run: |
           mkdir -p out
-          find dist -type f \( -name '*.tar.zst' -o -name 'wine-report.txt' \) -exec cp {} out/ \;
+          find dist -type f \( -name '*.tar.zst' -o -name '*-report.txt' \) -exec cp {} out/ \;
           cp NOTICE.md out/
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Publish
