@@ -44,6 +44,7 @@ license_pkg() {
     libbz2*) echo libbz2 ;;
     libbrotli*) echo brotli ;;
     libandroid-support*) echo libandroid-support ;;
+    libasound*) echo alsa-lib ;;
     *) echo "" ;;
   esac
 }
@@ -63,6 +64,13 @@ copy_license() {
 echo "== Our stand-in for libxkbregistry (avoids shipping libxml2 + ICU)"
 "$CC" -O2 -fPIC -shared -Wl,-soname,libxkbregistry.so -Wl,-z,max-page-size=16384 \
   -o "$OUT/lib/libxkbregistry.so" "$WS/runtime/xkbregistry-stub.c"
+
+echo "== TT Audio ALSA plugin (Wine's sound goes to the TT Play app)"
+"$CC" -O2 -fPIC -DPIC -shared -Wall -Wl,-soname,libasound_module_pcm_ttplay.so -Wl,-z,max-page-size=16384 \
+  -I"$WS/runtime" -idirafter "$TFS/include" \
+  -o "$OUT/lib/libasound_module_pcm_ttplay.so" "$WS/runtime/ttaudio-alsa.c" \
+  -L"$TFS/lib" -lasound
+"$READELF" --dyn-syms "$OUT/lib/libasound_module_pcm_ttplay.so" | grep -q "_snd_pcm_ttplay_open_dlsym_pcm_001"
 
 declare -A SEEN=()
 SHIPPED=()
@@ -106,6 +114,16 @@ fi
 echo "== winewayland.so needs:"
 needed_of "$ROOT"
 for dep in $(needed_of "$ROOT"); do add_lib "$dep"; done
+# Sound: Wine's ALSA driver and our plugin need libasound.
+SOUND_ROOT="$UNIXLIBS/winealsa.so"
+if [ ! -e "$SOUND_ROOT" ]; then
+  echo "ERROR: Wine was built without its ALSA sound driver (winealsa.so missing)" >&2
+  exit 1
+fi
+echo "== winealsa.so needs:"
+needed_of "$SOUND_ROOT"
+for dep in $(needed_of "$SOUND_ROOT"); do add_lib "$dep"; done
+for dep in $(needed_of "$OUT/lib/libasound_module_pcm_ttplay.so"); do add_lib "$dep"; done
 # Loaded by Wine at run time (not linked): FreeType draws all text in Windows programs.
 add_lib libfreetype.so
 
@@ -113,10 +131,12 @@ add_lib libfreetype.so
   echo "TT Play runtime libraries for Wine on Android"
   echo "Built from Termux packages (termux-on-gha build by GameNative); licenses in licenses/."
   echo "libxkbregistry.so is TT Play's own small stand-in (runtime/xkbregistry-stub.c)."
+  echo "libasound_module_pcm_ttplay.so is TT Play's own sound plugin (runtime/ttaudio-alsa.c)."
   echo
   echo "Files:"
   for f in "${SHIPPED[@]}"; do echo "  $f  (license: licenses/$(license_pkg "$f"))"; done
   echo "  libxkbregistry.so  (TT Play)"
+  echo "  libasound_module_pcm_ttplay.so  (TT Play)"
 } > "$OUT/RUNTIME.txt"
 
 echo "== Runtime libraries"

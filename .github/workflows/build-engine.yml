@@ -3,8 +3,8 @@ name: Build TT Play engine
 # Builds the parts of TT Play's game engine from their official source code:
 #   * Wine (Valve Proton, Android build scripts by GameNative)  LGPL-2.1
 #   * FEX as Windows DLLs (x86 -> ARM translation inside Wine)  MIT
-#   * Android libraries Wine needs to show windows (Termux packages, MIT-style licences)
-#     and the devkit for TT Display, TT Play's own display server
+#   * Android libraries Wine needs to show windows and play sound (Termux packages) plus
+#     TT Play's own sound plugin, and the devkit for TT Display, TT Play's own display server
 #   * Windows test programs (our own)
 # and publishes them as one release that the TT Play app downloads.
 
@@ -213,6 +213,8 @@ jobs:
           i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-win32.exe tests/hello-win.c
           x86_64-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-gui64.exe tests/hello-gui.c -lgdi32 -luser32
           i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-gui32.exe tests/hello-gui.c -lgdi32 -luser32
+          x86_64-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-sound64.exe tests/hello-sound.c -lwinmm
+          i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-sound32.exe tests/hello-sound.c -lwinmm
           tar -C tests-out -I 'zstd -19' -cf windows-tests.tar.zst .
       - uses: actions/upload-artifact@v4
         with:
