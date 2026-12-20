@@ -1,0 +1,231 @@
+name: Build TT Play engine
+
+# Builds the parts of TT Play's game engine from their official source code:
+#   * Wine (Valve Proton, Android build scripts by GameNative)  LGPL-2.1
+#   * FEX as Windows DLLs (x86 -> ARM translation inside Wine)  MIT
+#   * Windows test programs (our own)
+# and publishes them as one release that the TT Play app downloads.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/**'
+      - 'patches/**'
+      - 'scripts/**'
+      - 'tests/**'
+
+permissions:
+  contents: write
+
+env:
+  PROTON_REPO: GameNative/proton-wine
+  PROTON_REF: proton_11.0-3
+  PROTON_VERSION: 11.0-3
+  FEX_TAG: FEX-2612.1
+  NDK_VERSION: r27d
+  NDK_DIR_NAME: 27.3.13750724
+  LLVM_MINGW: llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64
+  LLVM_MINGW_URL: https://github.com/bylaws/llvm-mingw/releases/download/20250920/llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64.tar.xz
+  TERMUXFS_URL: https://github.com/GameNative/termux-on-gha/releases/download/build-20260218/termuxfs-aarch64.tar
+  NTSYNC_REF: v0.2.0
+
+jobs:
+  # ------------------------------------------------------------------ Wine
+  wine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Get Proton source (LGPL-2.1)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PROTON_REPO }}
+          ref: ${{ env.PROTON_REF }}
+          path: proton
+          fetch-depth: 1
+
+      - name: Host packages
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential git wget curl unzip flex bison gettext \
+            autoconf automake libtool pkg-config ccache zstd mingw-w64 \
+            gcc-multilib g++-multilib libfreetype6-dev libfreetype6-dev:i386 \
+            libpng-dev libpng-dev:i386 zlib1g-dev zlib1g-dev:i386
+
+      - name: Android libraries to build against (Termux packages)
+        run: |
+          mkdir -p "$HOME/termuxfs/aarch64"
+          cd "$HOME/termuxfs/aarch64"
+          wget -q "$TERMUXFS_URL"
+          tar -xf termuxfs-aarch64.tar
+          test -d "$HOME/termuxfs/aarch64/data/data/com.termux/files/usr"
+
+      - name: Restore Android NDK
+        id: ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/Android/Sdk/ndk/${{ env.NDK_DIR_NAME }}
+          key: android-ndk-${{ env.NDK_VERSION }}
+
+      - name: Download Android NDK
+        if: steps.ndk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/Android/Sdk/ndk" && cd "$HOME/Android/Sdk/ndk"
+          wget -q "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+          unzip -q "android-ndk-${NDK_VERSION}-linux.zip"
+          mv "android-ndk-${NDK_VERSION}" "$NDK_DIR_NAME"
+
+      - name: Restore llvm-mingw
+        id: mingw
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/${{ env.LLVM_MINGW }}
+          key: ${{ env.LLVM_MINGW }}
+
+      - name: Download llvm-mingw (Windows ARM64EC compiler)
+        if: steps.mingw.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/toolchains" && cd "$HOME/toolchains"
+          wget -q "$LLVM_MINGW_URL"
+          tar -xf "$(basename "$LLVM_MINGW_URL")"
+
+      - name: Get ntsync-android (LGPL)
+        uses: actions/checkout@v4
+        with:
+          repository: GameNative/ntsync-android
+          ref: ${{ env.NTSYNC_REF }}
+          path: ntsync-android
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-wine-${{ env.PROTON_REF }}-${{ github.sha }}
+          restore-keys: ccache-wine-${{ env.PROTON_REF }}-
+
+      - name: Restore wine-tools
+        uses: actions/cache@v4
+        with:
+          path: proton/wine-tools
+          key: wine-tools-${{ env.PROTON_REF }}-${{ hashFiles('proton/build-scripts/build-step0.sh') }}
+
+      - name: Build Wine for Android (ARM64EC)
+        env:
+          NTSYNC_ANDROID_DIR: ${{ github.workspace }}/ntsync-android
+        run: bash scripts/build-wine.sh "$GITHUB_WORKSPACE/proton" "$GITHUB_WORKSPACE/patches/wine"
+
+      - name: What Wine needs on the phone
+        run: bash scripts/report-wine.sh "$HOME/compiled-files-aarch64" "$HOME/Android/Sdk/ndk/$NDK_DIR_NAME" | tee wine-report.txt
+
+      - name: Package Wine
+        run: |
+          tar -C "$HOME/compiled-files-aarch64" -I 'zstd -19 -T0' -cf "wine-proton-${PROTON_VERSION}-arm64ec-android.tar.zst" bin lib share
+          ls -la wine-proton-*.tar.zst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wine
+          path: |
+            wine-proton-*.tar.zst
+            wine-report.txt
+          retention-days: 14
+
+  # ------------------------------------------------------------------ FEX
+  fex:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore llvm-mingw
+        id: mingw
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchains/${{ env.LLVM_MINGW }}
+          key: ${{ env.LLVM_MINGW }}
+
+      - name: Download llvm-mingw
+        if: steps.mingw.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/toolchains" && cd "$HOME/toolchains"
+          wget -q "$LLVM_MINGW_URL"
+          tar -xf "$(basename "$LLVM_MINGW_URL")"
+
+      - name: Get FEX source (MIT)
+        run: |
+          git clone --depth 1 --branch "$FEX_TAG" https://github.com/FEX-Emu/FEX fex
+          git -C fex submodule update --init --depth 1
+
+      - name: Host packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build cmake python3 zstd
+
+      - name: Build FEX Windows DLLs (ARM64EC for 64-bit games, WOW64 for 32-bit games)
+        run: bash scripts/build-fex.sh "$GITHUB_WORKSPACE/fex" "$HOME/toolchains/$LLVM_MINGW/bin" "$GITHUB_WORKSPACE/fex-out"
+
+      - name: Package FEX
+        run: |
+          tar -C fex-out -I 'zstd -19 -T0' -cf "fex-${FEX_TAG#FEX-}-dlls.tar.zst" .
+          tar -tf "fex-${FEX_TAG#FEX-}-dlls.tar.zst" --use-compress-program=unzstd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fex
+          path: fex-*-dlls.tar.zst
+          retention-days: 14
+
+  # ------------------------------------------------------------------ test programs
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq mingw-w64
+      - name: Build Windows test programs
+        run: |
+          mkdir -p tests-out
+          x86_64-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-win64.exe tests/hello-win.c
+          i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-win32.exe tests/hello-win.c
+          tar -C tests-out -I 'zstd -19' -cf windows-tests.tar.zst .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tests
+          path: windows-tests.tar.zst
+
+  # ------------------------------------------------------------------ release
+  release:
+    needs: [ wine, fex, tests ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Collect files
+        run: |
+          mkdir -p out
+          find dist -type f \( -name '*.tar.zst' -o -name 'wine-report.txt' \) -exec cp {} out/ \;
+          cp NOTICE.md out/
+          cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: engine-${{ github.run_number }}
+          name: TT Play engine ${{ github.run_number }}
+          prerelease: true
+          body: |
+            TT Play engine, built from source by GitHub Actions (commit ${{ github.sha }}).
+            Wine: ${{ env.PROTON_REPO }}@${{ env.PROTON_REF }} + patches in patches/wine (LGPL-2.1).
+            FEX: ${{ env.FEX_TAG }} (MIT). See NOTICE.md for all sources and licenses.
+          files: out/*

@@ -1,0 +1,23 @@
+# TT Play engine – sources and licenses
+
+Everything in the engine release is built from source by this repository's GitHub Actions.
+
+| Part | Source | License | Changes by TT Play |
+|---|---|---|---|
+| Wine (Valve Proton 11.0-3, with GameNative's Android build scripts and Android patches) | https://github.com/GameNative/proton-wine (branch `proton_11.0-3`), based on https://github.com/ValveSoftware/wine | LGPL-2.1 | Patches in [`patches/wine`](patches/wine) |
+| ntsync-android (userspace sync for Wine on Android) | https://github.com/GameNative/ntsync-android (`v0.2.0`) | LGPL-2.1 | none |
+| FEX (x86 → ARM translation, as Windows DLLs) | https://github.com/FEX-Emu/FEX | MIT | none |
+| Box64 (x86-64 → ARM translation, used by the app) | https://github.com/ptitSeb/box64 | MIT | Android seccomp patch, kept in the app repository build |
+| Windows test programs | [`tests/`](tests) | MIT (TT Play) | – |
+
+Build-time only (not shipped): Android NDK r27d, llvm-mingw 20250920 (https://github.com/bylaws/llvm-mingw),
+Termux-built Android libraries used to compile Wine (https://github.com/GameNative/termux-on-gha).
+
+## Wine patches
+
+| Patch | Origin | What it does |
+|---|---|---|
+| `0001-ntdll-arm64ec-code-map-47bit-on-39bit-host.patch` | The412Banner/proton-wine, commit d4c9ffa7 (LGPL-2.1) | On phones whose kernel uses a 39-bit address space, Wine's ARM64EC code map only covered 2^39, so a pointer above that crashed the game during error handling. Sizes the map for 47-bit addresses. |
+
+The full corresponding source of every LGPL part is the upstream repository at the listed branch plus the
+patches in this repository.

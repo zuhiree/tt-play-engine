@@ -1,0 +1,42 @@
+From d4c9ffa7c75095a9ec39577c2f616279441fe93f Mon Sep 17 00:00:00 2001
+From: The412Banner <the412banner@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 06:02:54 -0500
+Subject: [PATCH] ntdll: Size the ARM64EC code map for 47-bit addresses on a
+ 39-bit host.
+
+RtlIsEcCode returns FALSE above 2^47 and otherwise indexes the map. On a 39-bit
+Android kernel address_space_limit ends at 2^39, so the map covered only that
+(16 MB). Brawlhalla's Adobe AIR faulted in its Steam extension; unwinding through
+the AIR JIT frames handed RtlIsEcCode 0x42f81040b2df, the map read faulted, and
+each nested fault unwound the same frames until the main thread's stack overflowed
+in prepare_exception_arm64ec. The game's other threads kept the process alive, so
+Steam waited for it forever.
+
+Map at least the 47-bit range (4 GB, read-only and unbacked until read), as on a
+48-bit host, so such a pointer reads as not EC code.
+---
+ dlls/ntdll/unix/virtual.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 86f7889..42c7f4c 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3029,7 +3029,13 @@ BOOL is_emulated_code( ULONG_PTR ptr )
+ static void alloc_arm64ec_map(void)
+ {
+     unsigned int status;
+-    SIZE_T size = ((ULONG_PTR)address_space_limit + page_size) >> (page_shift + 3);  /* one bit per page */
++    /* RtlIsEcCode indexes the map for any address below 2^47. On a 39-bit host (Android)
++     * address_space_limit ends at 2^39 and a map sized from it covers only that, so a stray
++     * pointer above it (an exception unwound through JIT frames) faulted in RtlIsEcCode, and that
++     * fault's own unwind faulted again until the thread ran out of stack. Unread pages of the map
++     * cost no memory. */
++    ULONG_PTR limit = max( (ULONG_PTR)address_space_limit, (ULONG_PTR)1 << 47 );
++    SIZE_T size = (limit + page_size) >> (page_shift + 3);  /* one bit per page */
+ 
+     size = ROUND_SIZE( 0, size, host_page_mask );
+     status = map_view( &arm64ec_view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
+-- 
+2.43.0
+
