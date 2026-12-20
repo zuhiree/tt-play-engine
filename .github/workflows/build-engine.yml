@@ -131,10 +131,13 @@ jobs:
         run: bash scripts/build-wine.sh "$GITHUB_WORKSPACE/proton" "$GITHUB_WORKSPACE/patches/wine"
 
       - name: What Wine needs on the phone
+        shell: bash
         run: bash scripts/report-wine.sh "$HOME/compiled-files-aarch64" "$HOME/Android/Sdk/ndk/$NDK_DIR_NAME" | tee wine-report.txt
 
       - name: Package the libraries Wine needs on the phone, and the TT Display devkit
+        shell: bash
         run: |
+          set -o pipefail
           bash scripts/package-runtime.sh \
             "$HOME/termuxfs/aarch64/data/data/com.termux/files/usr" \
             "$HOME/compiled-files-aarch64" \

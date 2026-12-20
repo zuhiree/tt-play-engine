@@ -43,7 +43,7 @@ license_pkg() {
     libz.so*) echo zlib ;;
     libbz2*) echo libbz2 ;;
     libbrotli*) echo brotli ;;
-    libandroid-support*) echo libandroid-support ;;
+    libandroid-*) echo "${1%%.so*}" ;;
     libasound*) echo alsa-lib ;;
     *) echo "" ;;
   esac
