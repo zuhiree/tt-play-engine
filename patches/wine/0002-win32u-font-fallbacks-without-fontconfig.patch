@@ -1,0 +1,26 @@
+From: TT Play <ttplay@users.noreply.github.com>
+Subject: [PATCH] win32u: Don't use fontconfig for font fallbacks when it isn't loaded.
+
+Wine built with fontconfig support (SONAME_LIBFONTCONFIG) but started where the
+library is missing (Android: TT Play ships FreeType but not fontconfig) leaves
+the fontconfig function pointers NULL. fontconfig_enum_family_fallbacks() still
+called create_family_pattern() -> pFcPatternCreate(), a call through a NULL
+pointer during win32u's first-time initialisation. The desktop window class was
+then never registered, explorer.exe could not create the desktop and every
+program (wineboot first of all) failed.
+Every other fontconfig path already checks fontconfig_enabled; do the same here.
+
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index 1b8fb80..ef3732e 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -2038,6 +2038,9 @@ static BOOL fontconfig_enum_family_fallbacks( UINT pitch_and_family, int index,
+     char *str;
+     DWORD len;
+ 
++    /* fontconfig may be missing at run time even though Wine was built with it */
++    if (!fontconfig_enabled) return FALSE;
++
+     if ((pitch_and_family & FIXED_PITCH) || (pitch_and_family & 0xf0) == FF_MODERN) pat = create_family_pattern( "monospace", &pattern_fixed );
+     else if ((pitch_and_family & 0xf0) == FF_ROMAN) pat = create_family_pattern( "serif", &pattern_serif );
+     else pat = create_family_pattern( "sans", &pattern_sans );
