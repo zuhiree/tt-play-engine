@@ -245,15 +245,6 @@ static void unplace(mem_rec *m)
     m->placed = NULL;
 }
 
-/* place_dup()/place_move() scan and change the process's own address space
- * (/proc/self/maps, /proc/self/fd, mmap, mremap) to find and alias the
- * driver's GPU memory; DXVK allocates and maps memory from several threads
- * at once (its submit and queue worker threads among them), and two such
- * scans running at the same time could see each other's half-finished
- * mmap/munmap calls, so every placement and un-placement is serialized
- * through this lock. */
-static pthread_mutex_t g_place_lock = PTHREAD_MUTEX_INITIALIZER;
-
 /* ---------------------------------------------------------------- intercepted calls */
 
 static VKAPI_ATTR VkResult VKAPI_CALL ttvk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *ai,
@@ -278,11 +269,7 @@ static VKAPI_ATTR void VKAPI_CALL ttvk_FreeMemory(VkDevice device, VkDeviceMemor
     ttvk_device *dev = ttvk_device_get(device);
     if (!dev) return;
     mem_rec *m = ttvk_map_take(&g_mems, HKEY(mem));
-    if (m && m->method != PLACE_NONE) {
-        pthread_mutex_lock(&g_place_lock);
-        unplace(m);
-        pthread_mutex_unlock(&g_place_lock);
-    }
+    if (m && m->method != PLACE_NONE) unplace(m);
     free(m);
     dev->FreeMemory(device, mem, alloc);
 }
@@ -325,7 +312,6 @@ static VkResult map_common(ttvk_device *dev, const VkMemoryMapInfoKHR *info, voi
     int method = PLACE_NONE;
     place_diag diag = { 0 };
     int force = ttvk_env_int("TTVK_PLACE_METHOD", 0);
-    pthread_mutex_lock(&g_place_lock);
     if (force != PLACE_MOVE && place_dup(driver, target, len, &diag)) method = PLACE_DUP;
     else if (force != PLACE_DUP && place_move(driver, target, len, &diag)) method = PLACE_MOVE;
     /* place_dup() leaves the driver's own mapping untouched (duplicating a
@@ -337,7 +323,6 @@ static VkResult map_common(ttvk_device *dev, const VkMemoryMapInfoKHR *info, voi
      * mapped. place_move() already replaces "driver" with a PROT_NONE
      * reservation itself, so this only applies to PLACE_DUP. */
     if (method == PLACE_DUP) munmap(driver, len);
-    pthread_mutex_unlock(&g_place_lock);
     if (method == PLACE_NONE) {
         TTVK_ONCE("could not place GPU memory below 4 GB; 32-bit games may fail "
                   "(driver map: %s, region '%s', fd %s; dup mmap errno=%d %s; move mremap errno=%d %s)",
@@ -386,10 +371,8 @@ static void unmap_common(ttvk_device *dev, VkDeviceMemory mem, VkMemoryUnmapFlag
         if (m->method != PLACE_NONE) {
             void *placed = m->placed;
             size_t len = m->placed_len;
-            pthread_mutex_lock(&g_place_lock);
             unplace(m);
             if (!(flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT)) munmap(placed, len);
-            pthread_mutex_unlock(&g_place_lock);
             flags &= ~VK_MEMORY_UNMAP_RESERVE_BIT_EXT;
         }
         m->app_ptr = NULL;
