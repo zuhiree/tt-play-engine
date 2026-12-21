@@ -5,6 +5,8 @@ name: Build TT Play engine
 #   * FEX as Windows DLLs (x86 -> ARM translation inside Wine)  MIT
 #   * Android libraries Wine needs to show windows and play sound (Termux packages) plus
 #     TT Play's own sound plugin, and the devkit for TT Display, TT Play's own display server
+#   * TT Vulkan, TT Play's own Vulkan helper for phone GPUs (MIT, in runtime/ttvulkan)
+#   * DXVK (Direct3D 9/10/11 -> Vulkan, zlib license): official release files
 #   * Windows test programs (our own)
 # and publishes them as one release that the TT Play app downloads.
 
@@ -33,6 +35,11 @@ env:
   LLVM_MINGW_URL: https://github.com/bylaws/llvm-mingw/releases/download/20250920/llvm-mingw-20250920-ucrt-ubuntu-22.04-x86_64.tar.xz
   TERMUXFS_URL: https://github.com/GameNative/termux-on-gha/releases/download/build-20260218/termuxfs-aarch64.tar
   NTSYNC_REF: v0.2.0
+  VULKAN_HEADERS_REF: v1.4.309
+  DXVK_OLD: 1.10.3
+  DXVK_OLD_SHA256: 8d1a3c912761b450c879f98478ae64f6f6639e40ce6848170a0f6b8596fd53c6
+  DXVK_NEW: 2.7.1
+  DXVK_NEW_SHA256: d85ce7c79f57ecd765aaa1b9e7007cb875e6fde9f6d331df799bce73d513ce87
 
 jobs:
   # ------------------------------------------------------------------ Wine
@@ -134,6 +141,14 @@ jobs:
         shell: bash
         run: bash scripts/report-wine.sh "$HOME/compiled-files-aarch64" "$HOME/Android/Sdk/ndk/$NDK_DIR_NAME" | tee wine-report.txt
 
+      - name: Get Vulkan headers (Khronos, Apache-2.0 / MIT) for TT Vulkan
+        uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          ref: ${{ env.VULKAN_HEADERS_REF }}
+          path: vulkan-headers
+          fetch-depth: 1
+
       - name: Package the libraries Wine needs on the phone, and the TT Display devkit
         shell: bash
         run: |
@@ -203,6 +218,37 @@ jobs:
           path: fex-*-dlls.tar.zst
           retention-days: 14
 
+  # ------------------------------------------------------------------ DXVK
+  dxvk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download DXVK release files (zlib license)
+        run: |
+          set -e
+          mkdir -p dl dxvk-out/dxvk
+          for v in "$DXVK_OLD:$DXVK_OLD_SHA256" "$DXVK_NEW:$DXVK_NEW_SHA256"; do
+            ver="${v%%:*}"; sum="${v#*:}"
+            wget -q -O "dl/dxvk-$ver.tar.gz" "https://github.com/doitsujin/dxvk/releases/download/v$ver/dxvk-$ver.tar.gz"
+            echo "$sum  dl/dxvk-$ver.tar.gz" | sha256sum -c -
+            tar -xzf "dl/dxvk-$ver.tar.gz" -C dl
+            mkdir -p "dxvk-out/dxvk/$ver"
+            cp -r "dl/dxvk-$ver/x64" "dl/dxvk-$ver/x32" "dxvk-out/dxvk/$ver/"
+          done
+          wget -q -O dxvk-out/dxvk/LICENSE.txt "https://raw.githubusercontent.com/doitsujin/dxvk/v$DXVK_OLD/LICENSE"
+          {
+            echo "DXVK by Philip Rebohle and contributors - https://github.com/doitsujin/dxvk"
+            echo "zlib/libpng license (LICENSE.txt). Unmodified official release files:"
+            echo "  $DXVK_OLD  sha256 $DXVK_OLD_SHA256"
+            echo "  $DXVK_NEW  sha256 $DXVK_NEW_SHA256"
+          } > dxvk-out/dxvk/README.txt
+          tar -C dxvk-out -I 'zstd -19' -cf dxvk.tar.zst dxvk
+          tar -tf dxvk.tar.zst --use-compress-program=unzstd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dxvk
+          path: dxvk.tar.zst
+
   # ------------------------------------------------------------------ test programs
   tests:
     runs-on: ubuntu-24.04
@@ -218,6 +264,10 @@ jobs:
           i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-gui32.exe tests/hello-gui.c -lgdi32 -luser32
           x86_64-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-sound64.exe tests/hello-sound.c -lwinmm
           i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-sound32.exe tests/hello-sound.c -lwinmm
+          x86_64-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-d3d9-64.exe tests/hello-d3d9.c -ld3d9 -lgdi32 -luser32
+          i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-d3d9-32.exe tests/hello-d3d9.c -ld3d9 -lgdi32 -luser32
+          x86_64-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-d3d11-64.exe tests/hello-d3d11.c -ld3d11 -ldxgi -luuid -lgdi32 -luser32
+          i686-w64-mingw32-gcc -O2 -Wall -static -o tests-out/hello-d3d11-32.exe tests/hello-d3d11.c -ld3d11 -ldxgi -luuid -lgdi32 -luser32
           tar -C tests-out -I 'zstd -19' -cf windows-tests.tar.zst .
       - uses: actions/upload-artifact@v4
         with:
@@ -226,7 +276,7 @@ jobs:
 
   # ------------------------------------------------------------------ release
   release:
-    needs: [ wine, fex, tests ]
+    needs: [ wine, fex, dxvk, tests ]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -248,5 +298,6 @@ jobs:
           body: |
             TT Play engine, built from source by GitHub Actions (commit ${{ github.sha }}).
             Wine: ${{ env.PROTON_REPO }}@${{ env.PROTON_REF }} + patches in patches/wine (LGPL-2.1).
-            FEX: ${{ env.FEX_TAG }} (MIT). See NOTICE.md for all sources and licenses.
+            FEX: ${{ env.FEX_TAG }} (MIT). DXVK ${{ env.DXVK_OLD }} and ${{ env.DXVK_NEW }} (zlib).
+            TT Vulkan and TT Audio plugin: TT Play's own (MIT). See NOTICE.md for all sources and licenses.
           files: out/*

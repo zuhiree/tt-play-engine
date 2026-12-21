@@ -2,7 +2,8 @@
 # Packages two things after Wine is built:
 #
 #  1. runtime-android.tar.zst  - the extra Android libraries Wine needs on the phone to show
-#     windows (through TT Play's own display server, TT Display) and to draw text:
+#     windows (through TT Play's own display server, TT Display), to draw 3D (TT Vulkan,
+#     TT Play's own libvulkan.so.1) and to draw text:
 #     Wayland client, xkbcommon, FreeType and what they need. Android itself provides the
 #     rest (libc, libm, Vulkan ...). Each library's license is packed next to it.
 #
@@ -72,6 +73,19 @@ echo "== TT Audio ALSA plugin (Wine's sound goes to the TT Play app)"
   -L"$TFS/lib" -lasound
 "$READELF" --dyn-syms "$OUT/lib/libasound_module_pcm_ttplay.so" | grep -q "_snd_pcm_ttplay_open_dlsym_pcm_001"
 
+echo "== TT Vulkan (libvulkan.so.1): Vulkan for Wine and DXVK on the phone's own GPU driver"
+VKH="${VULKAN_HEADERS:-$WS/vulkan-headers/include}"
+test -f "$VKH/vulkan/vulkan_core.h"
+"$CC" -O2 -fPIC -shared -Wall -Wno-unused-parameter -Wno-missing-field-initializers -fvisibility=hidden \
+  -Wl,-soname,libvulkan.so.1 -Wl,-z,max-page-size=16384 -Wl,--no-undefined \
+  -I"$WS/runtime/ttvulkan" -I"$VKH" -idirafter "$TFS/include" \
+  -o "$OUT/lib/libvulkan.so.1" "$WS"/runtime/ttvulkan/ttvk_*.c \
+  -L"$TFS/lib" -lwayland-client -ldl -llog
+"$READELF" --dyn-syms "$OUT/lib/libvulkan.so.1" | grep -q " vkGetInstanceProcAddr"
+mkdir -p "$OUT/licenses/ttvulkan"
+cp "$WS/runtime/ttvulkan/LICENSE" "$OUT/licenses/ttvulkan/LICENSE"
+cp "$WS/runtime/ttvulkan/bcdec-LICENSE.txt" "$OUT/licenses/ttvulkan/bcdec-LICENSE.txt"
+
 declare -A SEEN=()
 SHIPPED=()
 
@@ -124,6 +138,7 @@ echo "== winealsa.so needs:"
 needed_of "$SOUND_ROOT"
 for dep in $(needed_of "$SOUND_ROOT"); do add_lib "$dep"; done
 for dep in $(needed_of "$OUT/lib/libasound_module_pcm_ttplay.so"); do add_lib "$dep"; done
+for dep in $(needed_of "$OUT/lib/libvulkan.so.1"); do add_lib "$dep"; done
 # Loaded by Wine at run time (not linked): FreeType draws all text in Windows programs.
 add_lib libfreetype.so
 
@@ -132,11 +147,13 @@ add_lib libfreetype.so
   echo "Built from Termux packages (termux-on-gha build by GameNative); licenses in licenses/."
   echo "libxkbregistry.so is TT Play's own small stand-in (runtime/xkbregistry-stub.c)."
   echo "libasound_module_pcm_ttplay.so is TT Play's own sound plugin (runtime/ttaudio-alsa.c)."
+  echo "libvulkan.so.1 is TT Vulkan, TT Play's own Vulkan helper (runtime/ttvulkan, MIT; BC decoding by bcdec, MIT/Unlicense)."
   echo
   echo "Files:"
   for f in "${SHIPPED[@]}"; do echo "  $f  (license: licenses/$(license_pkg "$f"))"; done
   echo "  libxkbregistry.so  (TT Play)"
   echo "  libasound_module_pcm_ttplay.so  (TT Play)"
+  echo "  libvulkan.so.1  (TT Play, licenses/ttvulkan)"
 } > "$OUT/RUNTIME.txt"
 
 echo "== Runtime libraries"

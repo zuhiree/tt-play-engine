@@ -11,9 +11,12 @@ Everything in the engine release is built from source by this repository's GitHu
 | Android libraries for Wine's display, fonts and sound (Wayland client, xkbcommon, FreeType, libpng, zlib, bzip2, brotli, alsa-lib, libffi, libandroid-support) | Termux packages, built by https://github.com/GameNative/termux-on-gha | MIT / FreeType / zlib / BSD / LGPL-2.1 (alsa-lib) / Apache-2.0 – each licence is packed in `runtime-android.tar.zst` under `licenses/` | none |
 | `libxkbregistry.so` stand-in | [`runtime/xkbregistry-stub.c`](runtime/xkbregistry-stub.c) | MIT (TT Play) | – |
 | TT Audio ALSA plugin (Wine's sound → the TT Play app) | [`runtime/ttaudio-alsa.c`](runtime/ttaudio-alsa.c) | MIT (TT Play) | – |
+| TT Vulkan (`libvulkan.so.1`: Wayland presenting, BC texture decoding, 32-bit memory maps and feature reporting for phone GPUs) | [`runtime/ttvulkan`](runtime/ttvulkan) | MIT (TT Play) | – |
+| bcdec (BC1–BC7 texture decoder, inside TT Vulkan) | https://github.com/iOrange/bcdec (v0.985) | MIT or Unlicense ([`bcdec-LICENSE.txt`](runtime/ttvulkan/bcdec-LICENSE.txt)) | none |
+| DXVK 1.10.3 and 2.7.1 (Direct3D 9/10/11 → Vulkan) | https://github.com/doitsujin/dxvk – official release files, checked by SHA-256 | zlib/libpng (`dxvk/LICENSE.txt` in `dxvk.tar.zst`) | none |
 | Windows test programs | [`tests/`](tests) | MIT (TT Play) | – |
 
-Build-time only (not shipped): Android NDK r27d, llvm-mingw 20250920 (https://github.com/bylaws/llvm-mingw),
+Build-time only (not shipped): Khronos Vulkan headers v1.4.309 (https://github.com/KhronosGroup/Vulkan-Headers, Apache-2.0/MIT), Android NDK r27d, llvm-mingw 20250920 (https://github.com/bylaws/llvm-mingw),
 Termux-built Android libraries used to compile Wine (https://github.com/GameNative/termux-on-gha).
 
 ## Wine patches
