@@ -82,7 +82,7 @@ test -f "$VKH/vulkan/vulkan_core.h"
   -Wl,-soname,libvulkan.so.1 -Wl,-z,max-page-size=16384 -Wl,--no-undefined \
   -I"$WS/runtime/ttvulkan" -I"$VKH" -idirafter "$TFS/include" \
   -o "$OUT/lib/libvulkan.so.1" "$WS"/runtime/ttvulkan/ttvk_*.c \
-  -L"$TFS/lib" -lwayland-client -landroid -ldl -llog
+  -L"$TFS/lib" -lwayland-client -ldl -llog
 "$READELF" --dyn-syms "$OUT/lib/libvulkan.so.1" > "$WS/syms-ttvulkan.txt"
 grep -q " vkGetInstanceProcAddr" "$WS/syms-ttvulkan.txt"
 mkdir -p "$OUT/licenses/ttvulkan"

@@ -10,8 +10,6 @@
 #define _GNU_SOURCE
 #include "ttvk.h"
 
-#include <android/native_window.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <poll.h>
 #include <stdio.h>
@@ -79,108 +77,8 @@ typedef struct ttvk_swapchain {
     int nbufs;
     struct wl_callback *frame_cb;
     uint64_t presents;
-
-    /* direct presentation: see ttdisplay_* functions below */
-    ANativeWindow *direct_window;
-    bool direct_active;
 } ttvk_swapchain;
 #define SWAPCHAIN_MAGIC 0x54545357u
-
-/* ================================================================== direct presentation
- *
- * TT Display is TT Play's own (software) Wayland compositor: wl_surface_commit() above
- * keeps it correctly informed of this window (mapped state, size, input hit-testing), but
- * whether it actually draws the window's picture depends on its own, separately evolving
- * compositing logic - logic that has already needed more than one fix for 3D windows
- * specifically. Rather than depend on that composited path for the one thing a game truly
- * needs (its own picture reliably reaching the screen), the same ANativeWindow TT Display
- * draws into is used here directly: once TT Display hands over producer rights (see
- * ttdisplay_set_external_producer() in ttd_android.c), each presented picture is written
- * straight to it with the same ANativeWindow_lock()/unlockAndPost() TT Display itself uses,
- * bypassing its composited draw path entirely. TT Display keeps tracking window state from
- * the commits below as before, which is still what keyboard and pointer routing relies on.
- */
-
-typedef ANativeWindow *(*ttdisplay_acquire_window_fn)(void);
-typedef void (*ttdisplay_set_external_producer_fn)(bool);
-
-static ttdisplay_acquire_window_fn g_ttd_acquire_window;
-static ttdisplay_set_external_producer_fn g_ttd_set_external_producer;
-static bool g_ttd_resolved;
-
-static void direct_present_resolve(void)
-{
-    if (g_ttd_resolved) return;
-    g_ttd_resolved = true;
-    /* libttdisplay.so is loaded elsewhere, from Java, well before any game can start;
-     * RTLD_NOLOAD just looks up the already-loaded library instead of loading a new one. */
-    void *h = dlopen("libttdisplay.so", RTLD_NOW | RTLD_NOLOAD);
-    if (!h) { TTVK_ONCE("TT Display's library is not loaded; pictures will only show through it"); return; }
-    g_ttd_acquire_window = (ttdisplay_acquire_window_fn)dlsym(h, "ttdisplay_acquire_window");
-    g_ttd_set_external_producer = (ttdisplay_set_external_producer_fn)dlsym(h, "ttdisplay_set_external_producer");
-    if (!g_ttd_acquire_window || !g_ttd_set_external_producer)
-        TTVK_ONCE("TT Display is missing the direct-presentation functions (old engine on a new app?)");
-}
-
-/* called once the swapchain's real Wayland surface is set up (wl_setup() succeeded) */
-static void direct_present_start(ttvk_swapchain *sc)
-{
-    direct_present_resolve();
-    if (!g_ttd_acquire_window || !g_ttd_set_external_producer) return;
-    sc->direct_window = g_ttd_acquire_window();
-    if (!sc->direct_window) return;
-    if (ANativeWindow_setBuffersGeometry(sc->direct_window, (int32_t)sc->extent.width,
-            (int32_t)sc->extent.height, WINDOW_FORMAT_RGBX_8888) != 0) {
-        ANativeWindow_release(sc->direct_window);
-        sc->direct_window = NULL;
-        return;
-    }
-    g_ttd_set_external_producer(true);
-    sc->direct_active = true;
-}
-
-static void direct_present_stop(ttvk_swapchain *sc)
-{
-    if (sc->direct_active && g_ttd_set_external_producer) g_ttd_set_external_producer(false);
-    sc->direct_active = false;
-    if (sc->direct_window) { ANativeWindow_release(sc->direct_window); sc->direct_window = NULL; }
-}
-
-/* one row of w BGRA/RGBA texels, same byte-order fix-up as copy_picture() further below */
-static void direct_copy_row(bool swap_rb, const uint32_t *src, uint32_t *dst, size_t w)
-{
-    if (!swap_rb) { memcpy(dst, src, w * 4); return; }
-    for (size_t i = 0; i < w; i++) {
-        uint32_t p = src[i];
-        dst[i] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) | ((p >> 16) & 0xffu);
-    }
-}
-
-/* writes one picture straight to the real screen */
-static void direct_present_show(ttvk_swapchain *sc, const uint8_t *readback_ptr)
-{
-    if (!sc->direct_active || !sc->direct_window) return;
-    ANativeWindow_Buffer buf;
-    if (ANativeWindow_lock(sc->direct_window, &buf, NULL) != 0) return;
-    if (buf.width < (int32_t)sc->extent.width || buf.height < (int32_t)sc->extent.height) {
-        ANativeWindow_unlockAndPost(sc->direct_window);
-        return;
-    }
-    if ((uint32_t)buf.stride == sc->extent.width) {
-        /* tightly packed either side: one big "row" */
-        direct_copy_row(sc->swap_rb, (const uint32_t *)readback_ptr, (uint32_t *)buf.bits,
-                         (size_t)sc->extent.width * sc->extent.height);
-    } else {
-        const uint8_t *src = readback_ptr;
-        uint8_t *dst = (uint8_t *)buf.bits;
-        for (uint32_t y = 0; y < sc->extent.height; y++) {
-            direct_copy_row(sc->swap_rb, (const uint32_t *)src, (uint32_t *)dst, sc->extent.width);
-            src += (size_t)sc->extent.width * 4;
-            dst += (size_t)buf.stride * 4;
-        }
-    }
-    ANativeWindow_unlockAndPost(sc->direct_window);
-}
 
 static pthread_mutex_t g_fallback_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -702,7 +600,6 @@ static VkResult record_copies(ttvk_swapchain *sc, uint32_t family)
 static void free_swapchain(ttvk_swapchain *sc)
 {
     if (!sc) return;
-    direct_present_stop(sc);
     if (sc->dev) destroy_images(sc);
     wl_teardown(sc);
     pthread_mutex_destroy(&sc->lock);
@@ -736,7 +633,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL ttvk_CreateSwapchainKHR(VkDevice device, c
     VkResult r = VK_ERROR_SURFACE_LOST_KHR;
     if (!wl_setup(sc, opaque)) goto fail;
     if ((r = create_images(sc, ci)) != VK_SUCCESS) goto fail;
-    direct_present_start(sc);
     *out = (VkSwapchainKHR)(uintptr_t)sc;
     TTVK_INFO("swapchain %ux%u, %u pictures, format %d, mode %d", sc->extent.width, sc->extent.height,
               sc->count, ci->imageFormat, ci->presentMode);
@@ -881,10 +777,6 @@ static VkResult present_one(ttvk_swapchain *sc, VkQueue queue, uint32_t family, 
         dev->InvalidateMappedMemoryRanges(dev->handle, 1, &mr);
     }
     im->acquired = false;
-
-    /* the picture is valid now: show it on the real screen right away, independent of
-     * whatever TT Display's own (wl_shm, below) path does with it */
-    direct_present_show(sc, im->readback_ptr);
 
     /* FIFO: wait (a little) until TT Display drew the previous picture */
     if (sc->mode == VK_PRESENT_MODE_FIFO_KHR || sc->mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR) {
