@@ -87,7 +87,7 @@ struct ttvk_pdev {
     bool x_ext_host;
     /* what TT Vulkan adds */
     bool emu_bc, emu_placed, emu_map2;
-    bool tf_streams_faked, tf_faked;
+    bool tf_streams_faked, tf_faked, tf_ext_faked;
     uint32_t hidden_host_types;   /* memory types shown without HOST_VISIBLE */
 };
 
@@ -129,7 +129,7 @@ struct ttvk_device {
     X(QueueSubmit) X(QueueSubmit2) X(QueueWaitIdle) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) \
     X(ImportSemaphoreFdKHR) X(ImportFenceFdKHR) \
-    X(CreateGraphicsPipelines)
+    X(CreateGraphicsPipelines) X(CmdBeginQuery) X(CmdEndQuery)
 #define X(n) PFN_vk##n n;
     TTVK_DEVICE_FUNCS(X)
 #undef X

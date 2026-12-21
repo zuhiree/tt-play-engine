@@ -19,6 +19,7 @@
 /* ================================================================== logging */
 
 static int g_log_level = -1;
+static bool g_any_tf_faked;
 
 int ttvk_env_int(const char *name, int def)
 {
@@ -435,6 +436,7 @@ static void pdev_init(ttvk_pdev *pd)
     pd->x_tf = props_have(e, n, "VK_EXT_transform_feedback");
     pd->x_host_query_reset = props_have(e, n, "VK_EXT_host_query_reset");
     pd->x_ext_host = props_have(e, n, "VK_EXT_external_memory_host");
+    if (getenv("TTVK_HIDE_FEATURES") && strstr(getenv("TTVK_HIDE_FEATURES"), "transform_feedback")) pd->x_tf = false;
 
     /* BC textures */
     pd->emu_bc = !pd->feats.textureCompressionBC;
@@ -467,7 +469,12 @@ static void pdev_init(ttvk_pdev *pd)
     if (pd->emu_bc) pd->faked.textureCompressionBC = VK_TRUE;
 
     /* transform feedback streams (geometry shaders) */
-    pd->tf_faked = pd->tf_streams_faked = false;
+    pd->tf_faked = pd->tf_streams_faked = pd->tf_ext_faked = false;
+    if (!pd->x_tf && ttvk_env_int("TTVK_FAKE_FEATURES", 1)) {
+        /* DXVK needs VK_EXT_transform_feedback for Direct3D 10/11: report it; games rarely use it */
+        pd->tf_ext_faked = pd->tf_faked = pd->tf_streams_faked = true;
+        g_any_tf_faked = true;
+    }
     if (pd->x_tf && inst->GetPhysicalDeviceFeatures2 && ttvk_env_int("TTVK_FAKE_FEATURES", 1)) {
         VkPhysicalDeviceTransformFeedbackFeaturesEXT tf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT };
         VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &tf };
@@ -485,8 +492,8 @@ static void pdev_init(ttvk_pdev *pd)
     for (size_t i = 0; i < TTVK_ARRAY_SIZE(fake_feature_offsets); i++)
         if (*feat_at(&pd->faked, fake_feature_offsets[i]) && len < sizeof(line) - 40)
             len += (size_t)snprintf(line + len, sizeof(line) - len, " %s", fake_feature_names[i]);
-    TTVK_INFO("GPU features added by TT Vulkan:%s%s", len ? line : " none",
-              pd->tf_streams_faked ? " geometryStreams" : "");
+    TTVK_INFO("GPU features added by TT Vulkan:%s%s%s", len ? line : " none",
+              pd->tf_streams_faked ? " geometryStreams" : "", pd->tf_ext_faked ? " VK_EXT_transform_feedback" : "");
     TTVK_INFO("BC (DXT) textures: %s; 32-bit memory maps: %s; driver extensions: swapchain=%d map_memory2=%d "
               "external_memory_host=%d semaphore_fd=%d fence_fd=%d transform_feedback=%d",
               pd->emu_bc ? "decoded by TT Vulkan" : "driver", pd->x_placed ? "driver" : (pd->emu_placed ? "TT Vulkan" : "off"),
@@ -588,9 +595,12 @@ static VKAPI_ATTR void VKAPI_CALL ttvk_GetPhysicalDeviceFeatures2(VkPhysicalDevi
 {
     ttvk_pdev *pd = ttvk_pdev_get(h);
     if (!pd) return;
-    static const VkStructureType ours[] = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT };
-    chain_cut cuts[4];
-    int nc = pd->emu_placed ? cut_structs(f, ours, 1, cuts, 4) : 0;
+    VkStructureType ours[2];
+    int no = 0;
+    if (pd->emu_placed) ours[no++] = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT;
+    if (pd->tf_ext_faked) ours[no++] = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
+    chain_cut cuts[8];
+    int nc = no ? cut_structs(f, ours, no, cuts, 8) : 0;
     pd->inst->GetPhysicalDeviceFeatures2(h, f);
     restore_structs(cuts, nc);
     apply_fake_features(pd, &f->features);
@@ -608,16 +618,31 @@ static VKAPI_ATTR void VKAPI_CALL ttvk_GetPhysicalDeviceProperties2(VkPhysicalDe
 {
     ttvk_pdev *pd = ttvk_pdev_get(h);
     if (!pd) return;
-    static const VkStructureType ours[] = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT };
-    chain_cut cuts[4];
-    int nc = pd->emu_placed ? cut_structs(p, ours, 1, cuts, 4) : 0;
+    VkStructureType ours[2];
+    int no = 0;
+    if (pd->emu_placed) ours[no++] = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT;
+    if (pd->tf_ext_faked) ours[no++] = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT;
+    chain_cut cuts[8];
+    int nc = no ? cut_structs(p, ours, no, cuts, 8) : 0;
     pd->inst->GetPhysicalDeviceProperties2(h, p);
     restore_structs(cuts, nc);
     if (pd->emu_placed) ttvk_mem_fill_properties(pd, p->pNext);
     for (VkBaseOutStructure *s = p->pNext; s; s = s->pNext) {
-        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT && pd->tf_streams_faked) {
-            VkPhysicalDeviceTransformFeedbackPropertiesEXT *tp = (void *)s;
-            if (tp->maxTransformFeedbackStreams < 4) tp->maxTransformFeedbackStreams = 4;
+        if (s->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_PROPERTIES_EXT) continue;
+        VkPhysicalDeviceTransformFeedbackPropertiesEXT *tp = (void *)s;
+        if (pd->tf_ext_faked) {
+            tp->maxTransformFeedbackStreams = 4;
+            tp->maxTransformFeedbackBuffers = 4;
+            tp->maxTransformFeedbackBufferSize = 0xffffffffu;
+            tp->maxTransformFeedbackStreamDataSize = 512;
+            tp->maxTransformFeedbackBufferDataSize = 512;
+            tp->maxTransformFeedbackBufferDataStride = 2048;
+            tp->transformFeedbackQueries = VK_FALSE;
+            tp->transformFeedbackStreamsLinesTriangles = VK_FALSE;
+            tp->transformFeedbackRasterizationStreamSelect = VK_FALSE;
+            tp->transformFeedbackDraw = VK_FALSE;
+        } else if (pd->tf_streams_faked && tp->maxTransformFeedbackStreams < 4) {
+            tp->maxTransformFeedbackStreams = 4;
         }
     }
 }
@@ -749,6 +774,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL ttvk_EnumerateDeviceExtensionProperties(Vk
     }
     VkExtensionProperties sw = { "VK_KHR_swapchain", 70 };
     all[m++] = sw;
+    if (pd->tf_ext_faked) {
+        VkExtensionProperties tf = { "VK_EXT_transform_feedback", 1 };
+        all[m++] = tf;
+    }
     if (pd->emu_placed) {
         VkExtensionProperties m2 = { "VK_KHR_map_memory2", 1 }, pl = { "VK_EXT_map_memory_placed", 1 };
         all[m++] = m2;
@@ -888,6 +917,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL ttvk_CreateDevice(VkPhysicalDevice h, cons
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         const char *e = ci->ppEnabledExtensionNames[i];
         if (!strcmp(e, "VK_KHR_swapchain")) continue;
+        if (!strcmp(e, "VK_EXT_transform_feedback") && pd->tf_ext_faked) continue;
         if (!strcmp(e, "VK_EXT_map_memory_placed")) { want_placed = true; if (pd->emu_placed) continue; }
         if (!strcmp(e, "VK_KHR_map_memory2")) { if (pd->emu_map2) continue; has_map2 = true; }
         if (!strcmp(e, "VK_KHR_external_semaphore_fd")) has_sem_fd = true;
@@ -912,9 +942,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL ttvk_CreateDevice(VkPhysicalDevice h, cons
         for (size_t i = 0; i < sizeof(core) / sizeof(VkBool32); i++) a[i] = a[i] && r[i];
         nci.pEnabledFeatures = &core;
     }
-    static const VkStructureType ours[] = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT };
-    chain_cut cuts[4];
-    int nc = pd->emu_placed ? cut_structs(&nci, ours, 1, cuts, 4) : 0;
+    VkStructureType ours[2];
+    int no = 0;
+    if (pd->emu_placed) ours[no++] = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT;
+    if (pd->tf_ext_faked) ours[no++] = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
+    chain_cut cuts[8];
+    int nc = no ? cut_structs(&nci, ours, no, cuts, 8) : 0;
     feat_save saves[512];
     int ns = clamp_feature_chain(pd, (void *)nci.pNext, saves, (int)TTVK_ARRAY_SIZE(saves));
 
@@ -1029,6 +1062,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL ttvk_CreateGraphicsPipelines(VkDevice devi
     VkPipelineShaderStageCreateInfo *st = malloc((size_t)count * 8 * sizeof(*st));
     feat_save saves[64];
     int ns = 0;
+    chain_cut pcuts[64];
+    int npc = 0;
     VkResult r = VK_ERROR_OUT_OF_HOST_MEMORY;
     if (!n || !rs || !ms || !vs || !ia || !st) goto done;
     memcpy(n, cis, count * sizeof(*n));
@@ -1069,6 +1104,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL ttvk_CreateGraphicsPipelines(VkDevice devi
             if (rs[i].depthClampEnable && !real->depthClamp) rs[i].depthClampEnable = VK_FALSE;
             if (rs[i].depthBiasClamp != 0.0f && !real->depthBiasClamp) rs[i].depthBiasClamp = 0.0f;
             if (rs[i].lineWidth != 1.0f && !real->wideLines) rs[i].lineWidth = 1.0f;
+            if (dev->pd->tf_ext_faked && npc < 60) {
+                static const VkStructureType stream[] = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT };
+                npc += cut_structs(&rs[i], stream, 1, pcuts + npc, 64 - npc);
+            }
             /* transform feedback stream selection needs geometry streams */
             if (dev->pd->tf_streams_faked) {
                 for (VkBaseOutStructure *s = (void *)rs[i].pNext; s; s = s->pNext) {
@@ -1102,6 +1141,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL ttvk_CreateGraphicsPipelines(VkDevice devi
     if (r != VK_SUCCESS) TTVK_ONCE("a game's drawing setup (pipeline) failed: %d", r);
 done:
     for (int i = ns - 1; i >= 0; i--) *saves[i].ptr = saves[i].val;
+    restore_structs(pcuts, npc);
     free(n); free(rs); free(ms); free(vs); free(ia); free(st);
     return r;
 }
@@ -1138,6 +1178,20 @@ static VKAPI_ATTR void VKAPI_CALL ttvk_CmdSetDepthBias(VkCommandBuffer cmd, floa
     dev->CmdSetDepthBias(cmd, constant, clamp, slope);
 }
 
+/* transform feedback commands when the driver has no VK_EXT_transform_feedback: stream output is skipped */
+static VKAPI_ATTR void VKAPI_CALL ttvk_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+    const VkBuffer *bufs, const VkDeviceSize *offs, const VkDeviceSize *sizes)
+{ TTVK_ONCE("a game uses stream output (transform feedback); this GPU has none, it is skipped"); }
+static VKAPI_ATTR void VKAPI_CALL ttvk_CmdBeginTransformFeedbackEXT(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+    const VkBuffer *bufs, const VkDeviceSize *offs) { }
+static VKAPI_ATTR void VKAPI_CALL ttvk_CmdEndTransformFeedbackEXT(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+    const VkBuffer *bufs, const VkDeviceSize *offs) { }
+static VKAPI_ATTR void VKAPI_CALL ttvk_CmdDrawIndirectByteCountEXT(VkCommandBuffer cmd, uint32_t instances, uint32_t first,
+    VkBuffer buf, VkDeviceSize off, uint32_t counter_off, uint32_t stride) { }
+static VKAPI_ATTR void VKAPI_CALL ttvk_CmdBeginQueryIndexedEXT(VkCommandBuffer cmd, VkQueryPool pool, uint32_t q,
+    VkQueryControlFlags flags, uint32_t index);
+static VKAPI_ATTR void VKAPI_CALL ttvk_CmdEndQueryIndexedEXT(VkCommandBuffer cmd, VkQueryPool pool, uint32_t q, uint32_t index);
+
 /* command buffers -> device, filled by ttvk_bc.c (which tracks command buffers) */
 extern ttvk_device *ttvk_bc_device_of_cmd(VkCommandBuffer cmd);
 static ttvk_device *g_last_device;
@@ -1155,6 +1209,28 @@ static ttvk_device *device_of_cmd(VkCommandBuffer cmd)
     g_last_device = dev;
     return dev;
 }
+
+static VKAPI_ATTR void VKAPI_CALL ttvk_CmdBeginQueryIndexedEXT(VkCommandBuffer cmd, VkQueryPool pool, uint32_t q,
+    VkQueryControlFlags flags, uint32_t index)
+{
+    ttvk_device *dev = device_of_cmd(cmd);
+    if (dev && index == 0) dev->CmdBeginQuery(cmd, pool, q, flags);
+}
+
+static VKAPI_ATTR void VKAPI_CALL ttvk_CmdEndQueryIndexedEXT(VkCommandBuffer cmd, VkQueryPool pool, uint32_t q, uint32_t index)
+{
+    ttvk_device *dev = device_of_cmd(cmd);
+    if (dev && index == 0) dev->CmdEndQuery(cmd, pool, q);
+}
+
+static const struct { const char *name; PFN_vkVoidFunction fn; } tf_procs[] = {
+    { "vkCmdBindTransformFeedbackBuffersEXT", (PFN_vkVoidFunction)ttvk_CmdBindTransformFeedbackBuffersEXT },
+    { "vkCmdBeginTransformFeedbackEXT", (PFN_vkVoidFunction)ttvk_CmdBeginTransformFeedbackEXT },
+    { "vkCmdEndTransformFeedbackEXT", (PFN_vkVoidFunction)ttvk_CmdEndTransformFeedbackEXT },
+    { "vkCmdDrawIndirectByteCountEXT", (PFN_vkVoidFunction)ttvk_CmdDrawIndirectByteCountEXT },
+    { "vkCmdBeginQueryIndexedEXT", (PFN_vkVoidFunction)ttvk_CmdBeginQueryIndexedEXT },
+    { "vkCmdEndQueryIndexedEXT", (PFN_vkVoidFunction)ttvk_CmdEndQueryIndexedEXT },
+};
 
 /* ================================================================== proc address tables */
 
@@ -1226,6 +1302,9 @@ static PFN_vkVoidFunction device_proc(ttvk_device *dev, const char *name)
         return fn;
     }
     if ((fn = ttvk_wsi_proc(name))) return fn;
+    if (dev ? dev->pd->tf_ext_faked : g_any_tf_faked)
+        for (size_t i = 0; i < TTVK_ARRAY_SIZE(tf_procs); i++)
+            if (!strcmp(tf_procs[i].name, name)) return tf_procs[i].fn;
     if ((!dev || dev->emu_placed || dev->emu_map2 || dev->emu_bc) && (fn = ttvk_mem_proc(name))) return fn;
     if ((!dev || dev->emu_bc) && (fn = ttvk_bc_proc(name))) return fn;
     return NULL;
