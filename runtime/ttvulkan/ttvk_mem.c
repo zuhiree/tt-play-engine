@@ -118,11 +118,34 @@ static bool find_map(void *addr, map_info *out)
         if (n >= sizeof(out->path)) n = sizeof(out->path) - 1;
         memcpy(out->path, p, n);
         out->path[n] = 0;
+        /* an fd whose file was unlinked (common for anonymous shared memory,
+         * e.g. memfd) still shows its original name, plus this kernel-added
+         * suffix; strip it so the /proc/self/fd readlink comparison in
+         * find_fd() still matches. */
+        static const char deleted[] = " (deleted)";
+        size_t dn = sizeof(deleted) - 1;
+        if (n >= dn && !memcmp(out->path + n - dn, deleted, dn))
+            out->path[n - dn] = 0;
         found = true;
         break;
     }
     fclose(f);
     return found;
+}
+
+/* names /proc/self/maps uses for mappings that are never backed by a
+ * reopenable file descriptor; anything else (including an anonymous shared
+ * mapping named by prctl(PR_SET_VMA), like "[anon:mali_gpu_mem]" from a GPU
+ * driver) is still worth asking find_fd() about. */
+static bool is_unbackable(const char *path)
+{
+    static const char *const names[] = {
+        "[stack]", "[heap]", "[vdso]", "[vvar]", "[vsyscall]", "[vectors]",
+    };
+    if (!strncmp(path, "[stack:", 7)) return true;
+    for (size_t i = 0; i < TTVK_ARRAY_SIZE(names); i++)
+        if (!strcmp(path, names[i])) return true;
+    return false;
 }
 
 static int find_fd(const map_info *mi)
@@ -161,27 +184,47 @@ static bool same_memory(volatile uint8_t *a, volatile uint8_t *b)
     return ok;
 }
 
-static bool place_dup(void *driver, void *placed, size_t len)
+/* why the two placement methods below did not work, for the one-time
+ * diagnostic in map_common() if neither succeeds. errno is unreliable once
+ * several syscalls ran after the one that actually failed, so each method
+ * records its own at the point of failure. */
+typedef struct place_diag {
+    bool map_found, shared, unbackable;
+    char path[256];
+    bool fd_found;
+    int mmap_errno;      /* place_dup's mmap, 0 if never reached */
+    int mremap_errno;    /* place_move's mremap, 0 if never reached */
+} place_diag;
+
+static bool place_dup(void *driver, void *placed, size_t len, place_diag *d)
 {
     map_info mi;
-    if (!find_map(driver, &mi) || !mi.shared || !mi.path[0] || mi.path[0] == '[') return false;
+    if (!find_map(driver, &mi)) return false;
+    d->map_found = true;
+    d->shared = mi.shared;
+    memcpy(d->path, mi.path, sizeof(d->path));
+    if (!mi.shared) return false;
+    d->unbackable = !mi.path[0] || is_unbackable(mi.path);
+    if (d->unbackable) return false;
     if ((uintptr_t)driver + len > mi.end) return false;
     int fd = find_fd(&mi);
     if (fd < 0) return false;
+    d->fd_found = true;
     off_t off = (off_t)(mi.offset + ((uintptr_t)driver - mi.start));
     void *p = mmap(placed, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, off);
-    if (p != placed) return false;
+    if (p != placed) { d->mmap_errno = errno; return false; }
     if (!same_memory(placed, driver)) {
         mmap(placed, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        d->mmap_errno = -1;   /* mapped, but the two addresses see different memory */
         return false;
     }
     return true;
 }
 
-static bool place_move(void *driver, void *placed, size_t len)
+static bool place_move(void *driver, void *placed, size_t len, place_diag *d)
 {
     void *p = mremap(driver, len, len, MREMAP_MAYMOVE | MREMAP_FIXED, placed);
-    if (p != placed) return false;
+    if (p != placed) { d->mremap_errno = errno; return false; }
     /* keep the old address range reserved so it can come back on unmap */
     mmap(driver, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
     return true;
@@ -267,11 +310,18 @@ static VkResult map_common(ttvk_device *dev, const VkMemoryMapInfoKHR *info, voi
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
     int method = PLACE_NONE;
+    place_diag diag = { 0 };
     int force = ttvk_env_int("TTVK_PLACE_METHOD", 0);
-    if (force != PLACE_MOVE && place_dup(driver, target, len)) method = PLACE_DUP;
-    else if (force != PLACE_DUP && place_move(driver, target, len)) method = PLACE_MOVE;
+    if (force != PLACE_MOVE && place_dup(driver, target, len, &diag)) method = PLACE_DUP;
+    else if (force != PLACE_DUP && place_move(driver, target, len, &diag)) method = PLACE_MOVE;
     if (method == PLACE_NONE) {
-        TTVK_ONCE("could not place GPU memory below 4 GB (%s); 32-bit games may fail", strerror(errno));
+        TTVK_ONCE("could not place GPU memory below 4 GB; 32-bit games may fail "
+                  "(driver map: %s, region '%s', fd %s; dup mmap errno=%d %s; move mremap errno=%d %s)",
+                  !diag.map_found ? "not found" : diag.shared ? "shared" : "private",
+                  diag.path[0] ? diag.path : "<none>",
+                  diag.unbackable ? "skipped" : diag.fd_found ? "found" : "not found",
+                  diag.mmap_errno, diag.mmap_errno > 0 ? strerror(diag.mmap_errno) : "-",
+                  diag.mremap_errno, diag.mremap_errno > 0 ? strerror(diag.mremap_errno) : "-");
         dev->UnmapMemory(dev->handle, info->memory);
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
