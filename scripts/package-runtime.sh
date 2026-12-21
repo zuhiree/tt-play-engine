@@ -71,7 +71,9 @@ echo "== TT Audio ALSA plugin (Wine's sound goes to the TT Play app)"
   -I"$WS/runtime" -idirafter "$TFS/include" \
   -o "$OUT/lib/libasound_module_pcm_ttplay.so" "$WS/runtime/ttaudio-alsa.c" \
   -L"$TFS/lib" -lasound
-"$READELF" --dyn-syms "$OUT/lib/libasound_module_pcm_ttplay.so" | grep -q "_snd_pcm_ttplay_open_dlsym_pcm_001"
+# (symbol lists go through a file: "grep -q" in a pipe can stop readelf early and fail the step)
+"$READELF" --dyn-syms "$OUT/lib/libasound_module_pcm_ttplay.so" > "$WS/syms-ttaudio.txt"
+grep -q "_snd_pcm_ttplay_open_dlsym_pcm_001" "$WS/syms-ttaudio.txt"
 
 echo "== TT Vulkan (libvulkan.so.1): Vulkan for Wine and DXVK on the phone's own GPU driver"
 VKH="${VULKAN_HEADERS:-$WS/vulkan-headers/include}"
@@ -81,7 +83,8 @@ test -f "$VKH/vulkan/vulkan_core.h"
   -I"$WS/runtime/ttvulkan" -I"$VKH" -idirafter "$TFS/include" \
   -o "$OUT/lib/libvulkan.so.1" "$WS"/runtime/ttvulkan/ttvk_*.c \
   -L"$TFS/lib" -lwayland-client -ldl -llog
-"$READELF" --dyn-syms "$OUT/lib/libvulkan.so.1" | grep -q " vkGetInstanceProcAddr"
+"$READELF" --dyn-syms "$OUT/lib/libvulkan.so.1" > "$WS/syms-ttvulkan.txt"
+grep -q " vkGetInstanceProcAddr" "$WS/syms-ttvulkan.txt"
 mkdir -p "$OUT/licenses/ttvulkan"
 cp "$WS/runtime/ttvulkan/LICENSE" "$OUT/licenses/ttvulkan/LICENSE"
 cp "$WS/runtime/ttvulkan/bcdec-LICENSE.txt" "$OUT/licenses/ttvulkan/bcdec-LICENSE.txt"
